@@ -43,6 +43,8 @@ atc --help
 
 ATC works with [GitKB](https://github.com/gitkb/gitkb-releases): GitKB Desktop installs and updates ATC for you.
 
+The GitKB ATC app (`gitkb-app-atc.gitkbapp`, released under `gitkb-app-atc-vX.Y.Z` tags) is published here too; GitKB Desktop installs and updates it from these releases. Those releases are never marked latest, so the install script and Homebrew always get the `atc` command.
+
 ## Issues
 
 Found a problem? [Open an issue](https://github.com/gitkb/atc-releases/issues/new/choose).
