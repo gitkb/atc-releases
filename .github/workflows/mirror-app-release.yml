@@ -1,0 +1,239 @@
+name: Mirror App Release
+
+# Publishes the GitKB ATC app package here, next to the atc command, so GitKB
+# Desktop installs it without a GitHub token. gitkb/gitkb-app-atc (private)
+# dispatches `app-release-created` after its release assets are uploaded (its
+# publish caller sets `mirror-repo: atc-releases`); this workflow re-publishes
+# the identical package under the same tag (gitkb-app-atc-vX.Y.Z). An app
+# release is never marked latest: install.sh and Homebrew follow the command's
+# vX.Y.Z releases, and Desktop picks the app's newest release by tag prefix.
+# Run it by hand to backfill a release.
+
+on:
+  repository_dispatch:
+    types: [app-release-created]
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "App name, e.g. atc for gitkb/gitkb-app-atc"
+        required: true
+      tag:
+        description: "Release tag in the app repo, e.g. gitkb-app-atc-v0.1.49"
+        required: true
+
+concurrency:
+  group: mirror-${{ github.event.client_payload.tag || inputs.tag }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  # Apps allowed to publish here.
+  APPS: atc
+
+jobs:
+  mirror-release:
+    name: Mirror App Package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve app and tag
+        id: info
+        env:
+          DISPATCH_APP: ${{ github.event.client_payload.app }}
+          DISPATCH_TAG: ${{ github.event.client_payload.tag }}
+          INPUT_APP: ${{ inputs.app }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "repository_dispatch" ]; then
+            APP="$DISPATCH_APP"; TAG="$DISPATCH_TAG"
+          else
+            APP="$INPUT_APP"; TAG="$INPUT_TAG"
+          fi
+          read -r -a apps <<<"$APPS"
+          if ! printf '%s\n' "${apps[@]}" | grep -qx -- "$APP"; then
+            echo "::error::App '$APP' is not allowed to publish here (allowed: $APPS)"
+            exit 1
+          fi
+          if [[ ! "$TAG" =~ ^gitkb-app-${APP}-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            echo "::error::Unsupported tag '$TAG'; expected gitkb-app-${APP}-vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          {
+            echo "repo=gitkb-app-${APP}"
+            echo "source=gitkb/gitkb-app-${APP}"
+            echo "tag=${TAG}"
+            echo "package=gitkb-app-${APP}.gitkbapp"
+          } >> "$GITHUB_OUTPUT"
+
+      # Reads the app's private release: contents read on that app's repo alone.
+      - name: Token to read the app's release
+        id: source-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.DEPENDENCY_UPDATES_APP_ID }}
+          private-key: ${{ secrets.DEPENDENCY_UPDATES_APP_KEY }}
+          owner: gitkb
+          repositories: ${{ steps.info.outputs.repo }}
+          permission-contents: read
+
+      - name: Download the package from the app's release
+        id: source
+        env:
+          GH_TOKEN: ${{ steps.source-token.outputs.token }}
+          SOURCE: ${{ steps.info.outputs.source }}
+          TAG: ${{ steps.info.outputs.tag }}
+          PACKAGE: ${{ steps.info.outputs.package }}
+        run: |
+          set -euo pipefail
+          # The mirror is a prerelease exactly when the app's own release is: release-please marks
+          # plain-version releases (gitkb-app-<app>-v0.2.2) as prereleases, so the tag says nothing.
+          # Read from the raw release JSON: the field must be a JSON boolean, not a value a client
+          # defaulted when it was missing or null.
+          prerelease="$(gh api "repos/${SOURCE}/releases/tags/${TAG}" --jq 'if (.prerelease | type) == "boolean" then .prerelease | tostring else "unknown" end')"
+          [[ "$prerelease" == true || "$prerelease" == false ]] || { echo "::error::$SOURCE $TAG does not say whether it is a prerelease"; exit 1; }
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          mkdir -p release
+          gh release download "$TAG" --repo "$SOURCE" \
+            --pattern "$PACKAGE" --pattern "$PACKAGE.sha256" --dir release
+
+      - name: Verify inventory and checksum
+        working-directory: release
+        env:
+          PACKAGE: ${{ steps.info.outputs.package }}
+        run: |
+          set -euo pipefail
+          diff -u <(printf '%s\n' "$PACKAGE" "$PACKAGE.sha256" | LC_ALL=C sort) \
+                  <(find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort) || {
+            echo "::error::Downloaded assets are not exactly $PACKAGE and its .sha256"
+            exit 1
+          }
+          sha256sum -c "$PACKAGE.sha256"
+
+      # A tag that is already public is never staged again: the action's overwrite mode would delete
+      # each public asset before uploading its replacement, so a failed upload would leave Desktop
+      # unable to install the pinned package. A draft left by a failed run has no tag lookup, so it
+      # is staged again below.
+      - name: Look up an existing public release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.info.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! release=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>lookup.err); then
+            grep -q 'HTTP 404' lookup.err || { cat lookup.err >&2; exit 1; }
+            echo "No public release for ${TAG}; staging a new one as a draft."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [ "$(jq -r .draft <<<"$release")" = false ] || { echo "::error::${TAG} lookup returned a draft"; exit 1; }
+          echo "${TAG} is already public; only missing assets will be added."
+          {
+            echo "exists=true"
+            echo "id=$(jq -r .id <<<"$release")"
+          } >> "$GITHUB_OUTPUT"
+
+      # Every check runs before the first change: a completed public asset whose digest differs from
+      # the verified source bytes, or one the source release does not have, stops the run unchanged.
+      # An interrupted upload can leave an empty, never-completed entry under an expected name; only
+      # such an entry is deleted (by id) and uploaded again.
+      - name: Add missing assets to the public release
+        if: steps.existing.outputs.exists == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.existing.outputs.id }}
+          TAG: ${{ steps.info.outputs.tag }}
+          PACKAGE: ${{ steps.info.outputs.package }}
+        run: |
+          set -euo pipefail
+          release=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}")
+          extra=$(jq -r '.assets[].name | select(. != env.PACKAGE and . != env.PACKAGE + ".sha256")' <<<"$release")
+          if [ -n "$extra" ]; then
+            echo "::error::${TAG} carries assets the app's release does not: ${extra//$'\n'/ }"
+            exit 1
+          fi
+          missing=()
+          incomplete=()
+          for name in "$PACKAGE" "$PACKAGE.sha256"; do
+            want="sha256:$(sha256sum "release/$name" | cut -d' ' -f1)"
+            asset=$(jq -c --arg n "$name" '[.assets[] | select(.name == $n)] | first' <<<"$release")
+            if [ "$asset" = null ]; then
+              missing+=("release/$name")
+            elif [ "$(jq -r '.state != "uploaded" and .size == 0' <<<"$asset")" = true ]; then
+              echo "$name on ${TAG} is an incomplete upload ($(jq -r .state <<<"$asset")); it will be uploaded again."
+              incomplete+=("$(jq -r .id <<<"$asset")")
+              missing+=("release/$name")
+            elif [ "$(jq -r '.state' <<<"$asset")" = uploaded ] && [ "$(jq -r '.digest // "none"' <<<"$asset")" = "$want" ]; then
+              echo "Keeping $name ($want)."
+            else
+              echo "::error::Public $name on ${TAG} is $(jq -c '{state, size, digest}' <<<"$asset"); the app's release has $want. Nothing was changed."
+              exit 1
+            fi
+          done
+          for id in "${incomplete[@]}"; do
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${id}"
+          done
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "Every asset is already public and identical."
+          else
+            gh release upload "$TAG" "${missing[@]}" --repo "$GITHUB_REPOSITORY"
+          fi
+
+      # A new tag is staged as a draft: the package and its checksum are attached and checked before
+      # anyone can see the release, whichever way it is flagged.
+      - name: Stage the release as a draft
+        id: release
+        if: steps.existing.outputs.exists == 'false'
+        uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3.0.0
+        with:
+          tag_name: ${{ steps.info.outputs.tag }}
+          name: ${{ steps.info.outputs.tag }}
+          draft: true
+          prerelease: ${{ steps.source.outputs.prerelease == 'true' }}
+          # "latest" stays the atc command's release (install.sh, Homebrew);
+          # Desktop selects the app's newest release by tag prefix.
+          make_latest: false
+          body: |
+            GitKB app package `${{ steps.info.outputs.package }}`, mirrored from its ${{ steps.info.outputs.tag }} release. GitKB Desktop installs and updates it automatically.
+          files: release/*
+          fail_on_unmatched_files: true
+          # Only a draft is ever overwritten here: a public tag takes the step above.
+          overwrite_files: true
+
+      - name: Verify the release assets match the app's release
+        env:
+          RELEASE_ID: ${{ steps.existing.outputs.id || steps.release.outputs.id }}
+          PUBLIC_TOKEN: ${{ github.token }}
+          SOURCE_TOKEN: ${{ steps.source-token.outputs.token }}
+          SOURCE: ${{ steps.info.outputs.source }}
+          TAG: ${{ steps.info.outputs.tag }}
+          PACKAGE: ${{ steps.info.outputs.package }}
+        run: |
+          set -euo pipefail
+          digests() { jq -r '.assets[] | "\(.name) \(.digest)"' | LC_ALL=C sort; }
+          # By id: a draft has no tag lookup yet.
+          public=$(GH_TOKEN="$PUBLIC_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" | digests)
+          source=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/${SOURCE}/releases/tags/${TAG}" \
+            | jq '.assets |= map(select(.name == env.PACKAGE or .name == env.PACKAGE + ".sha256"))' | digests)
+          if [ "$public" != "$source" ]; then
+            echo "::error::Published assets differ from ${SOURCE} ${TAG}"
+            diff <(echo "$source") <(echo "$public") || true
+            exit 1
+          fi
+          echo "$public"
+          echo "Release assets are byte-identical to ${SOURCE} ${TAG}."
+
+      # Applied only after verification; for an already public release, draft=false is a no-op.
+      - name: Publish the release with the app's prerelease flag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.existing.outputs.id || steps.release.outputs.id }}
+          PRERELEASE: ${{ steps.source.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false -F prerelease="$PRERELEASE" -f make_latest=false \
+            --jq '"Published \(.tag_name) (prerelease: \(.prerelease))"'
